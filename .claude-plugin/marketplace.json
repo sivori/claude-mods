@@ -32,6 +32,12 @@
       "version": "0.1.0"
     },
     {
+      "name": "now-playing",
+      "source": "./plugins/now-playing",
+      "description": "An Apple Music player pane: the album cover at full resolution, progress, bars tinted from the cover and play controls; /player drives Music from the prompt",
+      "version": "0.2.0"
+    },
+    {
       "name": "quest-board",
       "source": "./plugins/quest-board",
       "description": "Three daily quests from the repo's TODOs, open issues and failing tests, in a pane, with a toast for each one cleared",

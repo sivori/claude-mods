@@ -1,0 +1,11 @@
+{
+  "name": "now-playing",
+  "version": "0.2.0",
+  "description": "An Apple Music player pane: the album cover at full resolution, progress, bars tinted from the cover and play controls; /player drives Music from the prompt",
+  "author": {
+    "name": "sivori",
+    "url": "https://github.com/sivori"
+  },
+  "license": "MIT",
+  "types": "./types/index.d.ts"
+}

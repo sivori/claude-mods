@@ -1,6 +1,6 @@
 # claude-mods
 
-Small mods for [Claude Code](https://claude.com/claude-code): status lines, a band above the prompt, a docked pane, and a radio. Each one is a plugin of function hooks.
+Small mods for [Claude Code](https://claude.com/claude-code): status lines, a band above the prompt, docked panes, a radio and an Apple Music player. Each one is a plugin of function hooks.
 
 ![radio, backlog-band, spend-meter and commit-drift in a Claude Code terminal (illustration)](docs/mods.svg)
 
@@ -82,6 +82,16 @@ The images need a terminal with the kitty graphics protocol (kitty, Ghostty); el
 
 - **contact**: an email or URL sent in the museum's `AIC-User-Agent` header, as the Art Institute asks of API clients.
 - **seedDir**: a folder of `seed-*.jpg` paintings to fall back on when the museum is unreachable.
+
+### now-playing
+An Apple Music player in a pane (macOS). `/player show` docks it: the album cover at full resolution, the track and artist, a progress row, a row of bars tinted with colours from the cover, and ◀◀ ‖ ▶▶ buttons. The bars are decorative: they move while music plays and settle when it pauses, but they are not an audio spectrum.
+
+```
+/player show        open the pane
+/player             play or pause; also play | pause | next | prev
+```
+
+Everything comes from Music.app over AppleScript, covers included, so nothing goes over the network. Covers are converted with `sips` and cached in `~/.cache/now-playing/` (the newest 20). The full-resolution cover needs a terminal with the kitty graphics protocol (kitty, Ghostty); the Claude desktop app shows a smaller copy of it. Music is only read while the pane (or a desktop app session) is showing, every 2.5 seconds. The first time, macOS asks whether Claude Code may control Music.
 
 ## Developing
 
