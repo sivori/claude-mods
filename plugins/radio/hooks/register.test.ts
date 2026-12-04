@@ -55,7 +55,7 @@ function fakePlayer(on: Parameters<TestBody>[1], shared: Shared, refuseCommand =
     if (refuseCommand) throw new Error(`"/${e.name}" refused: it is the built-in /${e.name}`)
     return { value: { command: e.name } } as never
   })
-  on('clock.every', () => ({ value: { cancel() {} } }) as never)
+  on('clock.every', () => ({ value: undefined }))
   on('ui.status', (_$, e) => {
     statuses.push(e.text)
     return { value: undefined }
@@ -188,18 +188,13 @@ test('a fresh session that has heard nothing shows no band', async ($, on) => {
   const shared: Shared = { now: '', backend: 'mpv' }
   fakePlayer(on, shared)
   await $.session.start({ cwd: '/' } as never)
-  // The band passes the site on; with nothing beneath it in a test, mounting
-  // says so, which is the proof that radio drew nothing.
-  let passedOn = false
-  try {
-    await $.ui.mount({
-      plugin: 'radio',
-      surface: 'terminal',
-      component: 'AbovePrompt',
-      props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 80, scroll: { top: 0, bodyRows: 9, rows: 0 }, view: {} },
-    } as never)
-  } catch (error) {
-    passedOn = /no implementation for ui.render/.test(String(error))
-  }
-  expect(passedOn).toBe(true)
+  const ui = await $.ui.mount({
+    plugin: 'radio',
+    surface: 'terminal',
+    component: 'AbovePrompt',
+    props: { hasSurvey: false, isWorking: false, maxRows: 10, bodyColumns: 80, scroll: { top: 0, bodyRows: 9, rows: 0 }, view: {} },
+  } as never)
+  // Radio passes the site on, so nothing of its own is drawn there.
+  expect(await ui.find({ type: 'Text' })).toBeUndefined()
+  expect(await ui.find({ type: 'Button' })).toBeUndefined()
 })
