@@ -91,7 +91,11 @@ An Apple Music player in a pane (macOS). `/player show` docks it: the album cove
 /player             play or pause; also play | pause | next | prev
 ```
 
-Everything comes from Music.app over AppleScript, covers included, so nothing goes over the network. Covers are converted with `sips` and cached in `~/.cache/now-playing/` (the newest 20). The full-resolution cover needs a terminal with the kitty graphics protocol (kitty, Ghostty); the Claude desktop app shows a smaller copy of it. Music is only read while the pane (or a desktop app session) is showing, every 2.5 seconds. The first time, macOS asks whether Claude Code may control Music.
+All sessions on the same Mac account share one AppleScript reader. While a player pane, docked sidebar or desktop session is present, it checks Music every 2.5 seconds without launching Music. The first time, macOS may ask whether Claude Code can control Music. Buttons and `/player` send commands directly.
+
+The session running the reader closes it when it no longer needs playback updates. If that session disappears, another visible session takes over after a short delay. No background service needs to be installed.
+
+The reader shares the latest track details and up to 20 covers in `~/.cache/now-playing/shared-v1/`. It converts covers locally with `sips`. Full-resolution covers need a terminal with the kitty graphics protocol, such as kitty or Ghostty. The Claude desktop app uses a smaller copy.
 
 ## Developing
 
@@ -101,6 +105,8 @@ Each mod is `plugins/<name>/` with `.claude-plugin/plugin.json`, `hooks/hooks.js
 claude plugin validate plugins/<name>
 claude plugin test plugins/<name>
 ```
+
+For the Now Playing concurrency and macOS pipe tests, run `node --test tests/now-playing.test.mjs` with Node 24 or later. The pipe test uses a simulated track and leaves playback alone.
 
 ## License
 

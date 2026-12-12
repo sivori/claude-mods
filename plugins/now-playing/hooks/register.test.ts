@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 import { advance, barCount, bmpPixels, clockText, estimate, fit, newBars, parsePoll, pickPalette, pictureSvg, playerCells, seedOf, targetLevel } from './register'
 
@@ -105,8 +105,10 @@ test('the pane: full cover, bars and buttons in the terminal; a picture on deskt
   })
   on('clock.now', () => ({ value: NOW }) as never)
   on('process.run', (_$, e) => {
-    ran.push((e as { argv: string[] }).argv.join(' '))
-    return OK as never
+    const { argv } = e as { argv: string[] }
+    ran.push(argv.slice(0, 3).join(' '))
+    const stdout = ['playing', PLAYER.id, PLAYER.name, PLAYER.artist, PLAYER.album, '182', '77'].join(SEP)
+    return { value: { ...OK.value, stdout } } as never
   })
 
   const term = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
@@ -117,8 +119,8 @@ test('the pane: full cover, bars and buttons in the terminal; a picture on deskt
   await term.press({ key: 'skip' })
   await term.unmount()
   expect(ran.filter(r => r.startsWith('osascript -e'))).toEqual([
-    'osascript -e tell application "Music" to pause',
-    'osascript -e tell application "Music" to next track',
+    'osascript -e tell application "/System/Applications/Music.app" to pause',
+    'osascript -e tell application "/System/Applications/Music.app" to next track',
   ])
 
   const desk = await $.ui.mount({ ...PANE, surface: 'desktop' } as never)
@@ -133,4 +135,34 @@ test('with nothing playing the pane says so', async ($, on) => {
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
   expect(await ui.find({ type: 'Text', text: /Nothing playing in Music/ })).toBeDefined()
   await ui.unmount()
+})
+
+test('a hidden session stays idle and a visible follower reads only the shared snapshot', async ($, on) => {
+  const clock = mock.clock(on, { now: NOW })
+  mock.env(on, { HOME: '/home/test' })
+  const calls: string[] = []
+  let docked = false
+  on('session.start', () => ({ cwd: '/' }))
+  on('command.register', () => ({ value: { command: 'player' } }) as never)
+  on('ui.panes', () => ({ value: [] }) as never)
+  on('session.surfaces', () => ({ value: ['terminal'] }) as never)
+  on('state.get', (_$, e) => ({
+    value: { value: String(e.key) === 'docked' ? docked : PLAYER, version: 1 },
+  }) as never)
+  on('process.run', () => { calls.push('run'); return OK as never })
+  on('process.open', () => { calls.push('open'); throw new Error('unexpected reader') })
+  on('fs.read', (_$, e) => {
+    calls.push(e.path)
+    return { value: JSON.stringify({ at: NOW, value: PLAYER }) } as never
+  })
+
+  await $.session.start({ cwd: '/' } as never)
+  await clock.settle()
+  expect(calls).toEqual([])
+  docked = true
+  await clock.advance(2500)
+  expect(calls).toEqual(['/home/test/.cache/now-playing/shared-v1/snapshot.json'])
+  docked = false
+  await clock.advance(2500)
+  expect(calls.length).toBe(1)
 })

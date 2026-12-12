@@ -3,7 +3,9 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { NowPlaying, Preview } from '../types'
 
-const POLL_MS = 2_500
+import { POLL, POLL_MS, newReader, stopReader, tick } from './reader'
+import type { Ask } from './reader'
+
 // Re-publish the position only when it drifts this far from the estimate
 // (a seek): every write redraws the sidebar.
 const DRIFT_S = 2
@@ -13,32 +15,6 @@ const SEP = '\u001f'
 
 const now = atom({ plugin: 'now-playing', key: 'now' } as const, null)
 const DOCKED = { plugin: 'sidebar', key: 'docked' } as const
-
-// Read without launching Music: `application "Music" is running` doesn't.
-const POLL = `
-if application "Music" is not running then return "off"
-tell application "Music"
-  set playerState to player state as text
-  if playerState is not "playing" and playerState is not "paused" then return "stopped"
-  set theTrack to current track
-  set sep to character id 31
-  return playerState & sep & (database id of theTrack) & sep & (name of theTrack) & sep & (artist of theTrack) & sep & (album of theTrack) & sep & (duration of theTrack) & sep & player position
-end tell`
-
-const EXPORT = `
-on run argv
-  tell application "Music"
-    if (count of artworks of current track) is 0 then return "none"
-    set coverData to raw data of artwork 1 of current track
-  end tell
-  set outFile to open for access POSIX file (item 1 of argv) with write permission
-  try
-    set eof outFile to 0
-    write coverData to outFile
-  end try
-  close access outFile
-  return "ok"
-end run`
 
 const CONTROL: Record<string, string> = {
   play: 'play',
@@ -137,92 +113,136 @@ export function bmpPixels(b: Uint8Array): Rgb[] {
 const fromBase64 = (b64: string) =>
   (Uint8Array as unknown as { fromBase64(s: string): Uint8Array }).fromBase64(b64)
 
-let polling: Promise<void> | undefined
-let exporting: string | undefined
+type Art = Pick<NowPlaying, 'cover' | 'palette'> & { jpeg?: { width: number; height: number } }
+type Track = NowPlaying & Art
+const reader = newReader()
+let directory: string | undefined
+let lastArt: { id: string; art: Art; retryAt: number } | undefined
+let lastApplied = -1
 
-async function run($: EngineInterface, argv: string[], stdin?: string) {
-  return $.process.run(argv, { timeoutMs: 15_000, ...(stdin === undefined ? {} : { stdin }) }).catch(() => undefined)
+async function run($: EngineInterface, argv: string[]) {
+  return $.process.run(argv, { timeoutMs: 15_000 }).catch(() => undefined)
 }
 
 async function cacheDir($: EngineInterface) {
-  const home = (await run($, ['printenv', 'HOME']))?.stdout.trim() || '/tmp'
-  return `${home}/.cache/now-playing`
+  if (directory) return directory
+  const home = await $.env.get('HOME')
+  if (!home?.startsWith('/')) throw new Error('Missing home directory')
+  // Older versions prune all files directly under now-playing.
+  directory = `${home}/.cache/now-playing/shared-v1`
+  return directory
 }
 
-/** Export the current track's cover to PNG, read its palette, and attach both. */
-async function exportCover($: EngineInterface, id: string) {
-  if (exporting === id) return
-  exporting = id
-  try {
-    const dir = await cacheDir($)
-    await run($, ['mkdir', '-p', dir])
-    const raw = `${dir}/${id}.raw`
-    const png = `${dir}/${id}.png`
-    const bmp = `${dir}/${id}.bmp`
-    const wrote = await run($, ['osascript', '-', raw], EXPORT)
-    if (wrote?.stdout.trim() !== 'ok') return
-    const made = await run($, ['sips', '-s', 'format', 'png', '-Z', '600', raw, '--out', png])
-    if (made?.exitCode !== 0) return
-    const dims = await run($, ['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', png])
-    const width = Number(/pixelWidth: (\d+)/.exec(dims?.stdout ?? '')?.[1])
-    const height = Number(/pixelHeight: (\d+)/.exec(dims?.stdout ?? '')?.[1])
-    if (!(width > 0 && height > 0)) return
+async function dimensions($: EngineInterface, file: string) {
+  const dims = await run($, ['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', file])
+  const width = Number(/pixelWidth: (\d+)/.exec(dims?.stdout ?? '')?.[1])
+  const height = Number(/pixelHeight: (\d+)/.exec(dims?.stdout ?? '')?.[1])
+  return width > 0 && height > 0 ? { width, height } : undefined
+}
 
+// Only the lock holder writes artwork. Store the small JPEG separately so
+// terminal sessions never read it and desktop sessions read it once per track.
+async function exportCover($: EngineInterface, ask: Ask, dir: string, id: string): Promise<Art> {
+  if (!/^\d+$/.test(id)) return {}
+  const raw = `${dir}/${id}.raw`
+  const png = `${dir}/${id}.png`
+  const bmp = `${dir}/${id}.bmp`
+  const jpg = `${dir}/${id}.jpg`
+  try {
+    if (await ask(id) !== 'ok') return {}
+    const made = await run($, ['sips', '-s', 'format', 'png', '-Z', '600', raw, '--out', png])
+    if (made?.exitCode !== 0) return {}
+    const size = await dimensions($, png)
+    if (!size) return {}
+    const art: Art = { cover: { file: png, ...size } }
     await run($, ['sips', '-s', 'format', 'bmp', '-z', '24', '24', png, '--out', bmp])
     const thumb = await $.fs.read(bmp, { as: 'bytes' }).catch(() => undefined)
-    const palette = thumb ? pickPalette(bmpPixels(fromBase64(thumb.base64))) : undefined
-    await run($, ['rm', '-f', raw, bmp])
+    if (thumb) art.palette = pickPalette(bmpPixels(fromBase64(thumb.base64)))
 
-    // Only if that track is still the one playing.
-    await update($, now, prev => (prev?.id === id ? { ...prev, cover: { file: png, width, height }, palette } : prev))
-    await prune($, dir, `${id}.png`)
+    for (const quality of [70, 50, 35]) {
+      const made = await run($, ['sips', '-s', 'format', 'jpeg', '-s', 'formatOptions', String(quality), '-Z', String(PREVIEW_PX), png, '--out', jpg])
+      if (made?.exitCode !== 0) break
+      const info = await $.fs.stat(jpg).catch(() => undefined)
+      if (info && Math.ceil(info.size / 3) * 4 <= SVG_CAP) {
+        art.jpeg = await dimensions($, jpg)
+        break
+      }
+    }
+    await prune($, dir, id)
+    return art
   } finally {
-    exporting = undefined
+    await Promise.all([raw, bmp].map(file => $.fs.remove(file).catch(() => undefined)))
   }
 }
 
 async function prune($: EngineInterface, dir: string, keep: string) {
-  const entries = (await $.fs.list(dir).catch(() => [])).filter(e => e.kind === 'file' && e.name !== keep)
+  const entries = (await $.fs.list(dir).catch(() => [])).filter(e =>
+    e.kind === 'file' && /^\d+\.png$/.test(e.name) && e.name !== `${keep}.png`)
   const old = entries.sort((a, b) => b.mtimeMs - a.mtimeMs).slice(KEEP - 1)
-  if (old.length > 0) await run($, ['rm', '-f', ...old.map(e => `${dir}/${e.name}`)])
+  for (const item of old) {
+    for (const file of [item.name, item.name.replace(/\.png$/, '.jpg')]) {
+      await $.fs.remove(`${dir}/${file}`).catch(() => undefined)
+    }
+  }
 }
 
-async function pollOnce($: EngineInterface) {
-  const out = await run($, ['osascript', '-'], POLL)
-  if (out === undefined || out.exitCode !== 0) return
+async function sample($: EngineInterface, ask: Ask, dir: string) {
+  const out = await ask('poll')
   const at = await $.clock.now()
-  const next = parsePoll(out.stdout, at)
-  const prev = await read($, now)
+  const track = parsePoll(out, at)
+  if (!track) return { at, value: null }
+  if (lastArt?.id !== track.id || at >= lastArt.retryAt) {
+    const art = await exportCover($, ask, dir, track.id)
+    lastArt = { id: track.id, art, retryAt: art.cover ? Infinity : at + 60_000 }
+  }
+  return { at, value: { ...track, ...lastArt.art } }
+}
 
+async function applyTrack($: EngineInterface, next: Track | null, at: number) {
+  if (at <= lastApplied) return
+  lastApplied = at
+  const prev = await read($, now)
+  if (at !== lastApplied) return
   if (next === null) {
     if (prev !== null) await update($, now, () => null)
     return
   }
-
-  const sameTrack = prev?.id === next.id
-  const changed =
-    !sameTrack ||
-    prev.state !== next.state ||
-    prev.name !== next.name ||
-    Math.abs(estimate(prev, at) - next.position) > DRIFT_S
-  if (changed) {
+  const { jpeg, ...track } = next
+  const sameTrack = prev?.id === track.id
+  if (!sameTrack || prev.state !== track.state || prev.name !== track.name ||
+    (track.cover && prev.cover?.file !== track.cover.file) ||
+    Math.abs(estimate(prev, at) - track.position) > DRIFT_S) {
     await update($, now, old => ({
-      ...next,
-      ...(old?.id === next.id ? { cover: old.cover, palette: old.palette } : {}),
+      ...(old?.id === track.id ? { cover: old.cover, palette: old.palette } : {}),
+      ...track,
     }))
   }
-  if (!sameTrack || prev.cover === undefined) void exportCover($, next.id).catch(() => undefined)
+  if (!jpeg || !track.cover || (await read($, preview))?.file === track.cover.file) return
+  const surfaces = await $.session.surfaces().catch(() => [] as const)
+  if (!surfaces.some(surface => surface !== 'terminal')) return
+  const file = track.cover.file
+  const bytes = await $.fs.read(file.replace(/\.png$/, '.jpg'), { as: 'bytes' }).catch(() => undefined)
+  if (bytes && bytes.base64.length <= SVG_CAP && at === lastApplied) {
+    await update($, preview, () => ({ file, jpeg: bytes.base64, ...jpeg }))
+  }
 }
 
-/**
- * One poll at a time; callers during a poll share it. It never rejects: it
- * runs unawaited from timers and buttons, and the next poll tries again.
- */
-function poll($: EngineInterface) {
-  polling ??= pollOnce($).catch(() => undefined).finally(() => {
-    polling = undefined
-  })
-  return polling
+let syncing = false
+async function sync($: EngineInterface) {
+  if (syncing) return
+  syncing = true
+  try {
+    await sensePane($)
+    if (!(await isWatched($))) {
+      await stopReader($, reader)
+      return
+    }
+    const dir = await cacheDir($)
+    const snapshot = await tick($, reader, dir, ask => sample($, ask, dir))
+    if (snapshot) await applyTrack($, snapshot.value, snapshot.at)
+  } finally {
+    syncing = false
+  }
 }
 
 // ── Pane ────────────────────────────────────────────────────────────────────
@@ -378,7 +398,6 @@ let bars: Bars | undefined
 let live: { player: NowPlaying; columns: number } | undefined
 let lastFrameAt: number | undefined
 let isPaneShown = false
-let previewing = false
 
 function barsFor(id: string) {
   if (bars?.id !== id) bars = newBars(id)
@@ -410,35 +429,6 @@ export function pictureSvg(p: Pick<Preview, 'jpeg' | 'width' | 'height'>): strin
   )
 }
 
-/** A small JPEG of the cover, for the desktop app, which has no `Image`. */
-async function refreshPreview($: EngineInterface) {
-  if (previewing) return
-  const surfaces = await $.session.surfaces().catch(() => [] as const)
-  if (!surfaces.some(surface => surface !== 'terminal')) return
-  const file = (await read($, now))?.cover?.file
-  const have = await read($, preview)
-  if (file === undefined || have?.file === file) return
-  previewing = true
-  try {
-    const out = `${await cacheDir($)}/preview.jpg`
-    for (const quality of [70, 50, 35]) {
-      const made = await run($, ['sips', '-s', 'format', 'jpeg', '-s', 'formatOptions', String(quality), '-Z', String(PREVIEW_PX), file, '--out', out])
-      if (made?.exitCode !== 0) return
-      const dims = await run($, ['sips', '-g', 'pixelWidth', '-g', 'pixelHeight', out])
-      const width = Number(/pixelWidth: (\d+)/.exec(dims?.stdout ?? '')?.[1])
-      const height = Number(/pixelHeight: (\d+)/.exec(dims?.stdout ?? '')?.[1])
-      const bytes = await $.fs.read(out, { as: 'bytes' }).catch(() => undefined)
-      if (!bytes || !(width > 0 && height > 0)) return
-      if (bytes.base64.length <= SVG_CAP) {
-        await update($, preview, () => ({ file, jpeg: bytes.base64, width, height }))
-        return
-      }
-    }
-  } finally {
-    previewing = false
-  }
-}
-
 async function sensePane($: EngineInterface) {
   const mine = (await $.ui.panes()).find(pane => pane.id === PANE)
   isPaneShown = mine !== undefined && mine.isPlaced && mine.isShown
@@ -461,8 +451,12 @@ async function isWatched($: EngineInterface) {
 async function control($: EngineInterface, verb: string) {
   const action = CONTROL[verb]
   if (action === undefined) return undefined
-  const done = await run($, ['osascript', '-e', `tell application "Music" to ${action}`])
-  void poll($)
+  // A user action runs once and reports the new state in the same call.
+  const done = await run($, ['osascript', '-e', `tell application "/System/Applications/Music.app" to ${action}`, '-e', POLL])
+  if (done?.exitCode === 0) {
+    const at = await $.clock.now()
+    await applyTrack($, parsePoll(done.stdout, at), at)
+  }
   return done
 }
 
@@ -478,13 +472,10 @@ export const register: Register = on => {
       .catch(() => undefined)
     // Only poll while something shows the player (many sessions can be open
     // at once, most of them showing nothing of it).
-    $.clock.every(POLL_MS, () => {
-      void isWatched($).then(watched => (watched ? poll($) : undefined))
-      void sensePane($).catch(() => undefined)
-      void refreshPreview($).catch(() => undefined)
-    })
+    const refresh = () => void sync($).catch(() => undefined)
+    $.clock.every(POLL_MS, refresh)
     $.clock.every(FRAME_MS, () => void frame($))
-    void poll($)
+    refresh()
     return started
   })
 
@@ -501,14 +492,12 @@ export const register: Register = on => {
     const verb = e.args.trim() || 'toggle'
     if (verb === 'show') {
       const opened = await $.ui.open({ id: PANE, title: 'Now playing' })
-      await sensePane($)
-      void poll($)
+      void sync($).catch(() => undefined)
       return { text: opened.isPlaced ? 'Player open.' : 'The player waits for a wider terminal.' }
     }
-    if (CONTROL[verb] === undefined) return { text: `Unknown: ${verb}. Use show, toggle, play, pause, next or prev.` }
+    if (!Object.hasOwn(CONTROL, verb)) return { text: `Unknown: ${verb}. Use show, toggle, play, pause, next or prev.` }
     const done = await control($, verb)
     if (done?.exitCode !== 0) return { text: `Music didn't respond: ${done?.stderr.trim() || 'no answer'}` }
-    await poll($)
     const playing = await read($, now)
     return { text: playing ? `${playing.state === 'playing' ? '▶' : '‖'} ${playing.name} · ${playing.artist}` : 'Music is stopped.' }
   })
