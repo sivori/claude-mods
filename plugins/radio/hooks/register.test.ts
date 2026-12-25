@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 import type { TestBody } from 'claude-code/testing'
 
 import { listing, parse, parseStatus, STATIONS } from './register'
@@ -43,7 +43,7 @@ test('status output names the station and backend', () => {
 type Shared = { now: string; backend: 'mpv' | 'ffplay'; volume?: string }
 
 /** Stands in for the shared player: argv[4] is the CTL action. */
-function fakePlayer(on: Parameters<TestBody>[1], shared: Shared, refuseCommand = false) {
+function fakePlayer(on: Parameters<TestBody>[1], shared: Shared, refuseCommand = false, stubTimers = true) {
   const runs: string[][] = []
   const statuses: (string | undefined)[] = []
   on('session.start', () => ({ cwd: '/' }))
@@ -55,7 +55,7 @@ function fakePlayer(on: Parameters<TestBody>[1], shared: Shared, refuseCommand =
     if (refuseCommand) throw new Error(`"/${e.name}" refused: it is the built-in /${e.name}`)
     return { value: { command: e.name } } as never
   })
-  on('clock.every', () => ({ value: undefined }))
+  if (stubTimers) on('clock.every', () => ({ value: undefined }))
   on('ui.status', (_$, e) => {
     statuses.push(e.text)
     return { value: undefined }
@@ -197,4 +197,39 @@ test('a fresh session that has heard nothing shows no band', async ($, on) => {
   // Radio passes the site on, so nothing of its own is drawn there.
   expect(await ui.find({ type: 'Text' })).toBeUndefined()
   expect(await ui.find({ type: 'Button' })).toBeUndefined()
+})
+
+/** Counts `status` runs over idle minutes; the player's file exists while something plays. */
+async function ticking($: Parameters<TestBody>[0], on: Parameters<TestBody>[1], shared: Shared) {
+  const clock = mock.clock(on, { now: 1_800_000_000_000 })
+  mock.env(on, { HOME: '/home/test' })
+  const { runs, statuses } = fakePlayer(on, shared, false, false)
+  on('fs.exists', (_$, e) => ({ value: e.path === '/home/test/.cache/claude-radio/now' && shared.now !== '' }) as never)
+  await $.session.start({ cwd: '/' } as never)
+  return { clock, runs, statuses }
+}
+
+test('silent, the timer starts no process; it notices a stream started elsewhere and its end', async ($, on) => {
+  const shared: Shared = { now: '', backend: 'mpv' }
+  const { clock, runs, statuses } = await ticking($, on, shared)
+  const atStart = runs.length
+  await clock.advance(60_000)
+  expect(runs.length).toBe(atStart)
+
+  shared.now = '4'
+  await clock.advance(10_000)
+  expect(runs.length).toBe(atStart + 1)
+  expect(statuses.at(-1)).toBe('♪ SomaFM Groove Salad')
+
+  shared.now = ''
+  await clock.advance(10_000)
+  expect(runs.length).toBe(atStart + 1)
+  expect(statuses.at(-1)).toBeUndefined()
+})
+
+test('with stopWithLastSession the timer keeps renewing the lease', { options: { stopWithLastSession: true } }, async ($, on) => {
+  const { clock, runs } = await ticking($, on, { now: '', backend: 'mpv' })
+  const atStart = runs.length
+  await clock.advance(30_000)
+  expect(runs.length).toBe(atStart + 3)
 })

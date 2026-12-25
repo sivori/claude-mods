@@ -158,10 +158,22 @@ async function publish($: EngineInterface, now: NowPlaying | null) {
   }
 }
 
-/** Re-read the shared player; another session may have switched or stopped it. */
-async function sync($: EngineInterface) {
-  const { stdout } = await ctl($, ['status', sessionId])
-  const now = parseStatus(stdout)
+/** Whether the shared player's file is there; without it, nothing plays. */
+async function hasPlayer($: EngineInterface) {
+  const home = await $.env.get('HOME').catch(() => undefined)
+  if (!home) return true // Can't tell: let the script look.
+  return $.fs.exists(`${home}/.cache/claude-radio/now`).catch(() => true)
+}
+
+/**
+ * Re-read the shared player; another session may have switched or stopped it.
+ * A timer tick asks the script (a shell and half a dozen commands) only when
+ * there is a player to ask about. With stopWithLastSession on it always runs,
+ * since it also renews this session's lease.
+ */
+async function sync($: EngineInterface, isTick = false) {
+  const isSilent = isTick && !stopWithLastSession && !(await hasPlayer($))
+  const now = isSilent ? null : parseStatus((await ctl($, ['status', sessionId])).stdout)
   const was = await read($, nowPlaying)
   // Another session may have changed the volume; the band shows it.
   const stored = clamp(Number((await $.store.get('volume')) ?? volume))
@@ -221,7 +233,7 @@ export const register: Register = (on, options) => {
     // Sync and the timer first: they drive the band and the status line, and
     // must run even when registering the command below is refused.
     await sync($)
-    $.clock.every(10_000, () => sync($))
+    $.clock.every(10_000, () => sync($, true))
     // A reload can find /tune still held from the last load (or by a second
     // copy of this mod), and the engine refuses the name; the command.run
     // hook still answers it, so carry on.
