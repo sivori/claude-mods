@@ -398,6 +398,25 @@ let bars: Bars | undefined
 let live: { player: NowPlaying; columns: number } | undefined
 let lastFrameAt: number | undefined
 let isPaneShown = false
+// The frame timer exists only while the bars move. Merely firing 12 times a
+// second, with nothing to draw, was most of an idle session's CPU.
+let frames: { cancel: () => void } | undefined
+
+function isMoving() {
+  if (!isPaneShown || live === undefined || bars === undefined) return false
+  return live.player.state === 'playing' || bars.levels.some(level => level >= 0.004)
+}
+
+function startFrames($: EngineInterface) {
+  if (frames !== undefined || !isMoving()) return
+  frames = $.clock.every(FRAME_MS, () => void frame($))
+}
+
+function stopFrames() {
+  frames?.cancel()
+  frames = undefined
+  lastFrameAt = undefined
+}
 
 function barsFor(id: string) {
   if (bars?.id !== id) bars = newBars(id)
@@ -405,16 +424,15 @@ function barsFor(id: string) {
 }
 
 async function frame($: EngineInterface) {
-  if (!isPaneShown || live === undefined || bars === undefined) {
-    lastFrameAt = undefined
+  // Hidden, stopped, or paused and settled: nothing moves, so nothing to send.
+  if (!isMoving() || live === undefined || bars === undefined) {
+    stopFrames()
     return
   }
   const at = await $.clock.now()
   const dt = lastFrameAt === undefined ? 0 : (at - lastFrameAt) / 1000
   lastFrameAt = at
   const isPlaying = live.player.state === 'playing'
-  // Paused and settled: nothing moves, so nothing to send.
-  if (!isPlaying && bars.levels.every(level => level < 0.004)) return
   advance(bars, dt, isPlaying, barCount(live.columns))
   await $.ui
     .blit({ requestId: PANE, key: PLAYER_KEY, cells: encode(playerCells(live.player, bars, live.columns, at)) })
@@ -432,6 +450,7 @@ export function pictureSvg(p: Pick<Preview, 'jpeg' | 'width' | 'height'>): strin
 async function sensePane($: EngineInterface) {
   const mine = (await $.ui.panes()).find(pane => pane.id === PANE)
   isPaneShown = mine !== undefined && mine.isPlaced && mine.isShown
+  startFrames($)
 }
 
 /**
@@ -474,7 +493,6 @@ export const register: Register = on => {
     // at once, most of them showing nothing of it).
     const refresh = () => void sync($).catch(() => undefined)
     $.clock.every(POLL_MS, refresh)
-    $.clock.every(FRAME_MS, () => void frame($))
     refresh()
     return started
   })
@@ -552,13 +570,15 @@ export const register: Register = on => {
     const room = (e.props.scroll?.bodyRows ?? e.viewport?.rows ?? 30) - PLAYER_ROWS
     const box = player.cover && room >= MIN_ART_ROWS ? fit(player.cover.width, player.cover.height, width, room) : undefined
     live = { player, columns: width }
+    const cells = encode(playerCells(player, barsFor(player.id), width, at))
+    startFrames($)
     return (
       <Box flexDirection="column">
         {box && player.cover ? (
           <Image key="cover" source={{ file: player.cover.file, format: 'png' }} columns={box.columns} rows={box.rows} alt={`${player.album} cover`} />
         ) : null}
         {caption}
-        <Raster key={PLAYER_KEY} columns={width} rows={1 + BAR_ROWS} cells={encode(playerCells(player, barsFor(player.id), width, at))} />
+        <Raster key={PLAYER_KEY} columns={width} rows={1 + BAR_ROWS} cells={cells} />
         {controls}
       </Box>
     )
