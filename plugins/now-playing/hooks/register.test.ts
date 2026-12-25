@@ -166,3 +166,54 @@ test('a hidden session stays idle and a visible follower reads only the shared s
   await clock.advance(2500)
   expect(calls.length).toBe(1)
 })
+
+test('the frame timer runs only while the bars move', async ($, on) => {
+  let ticks = 0
+  // Sees every firing. Before mock.clock, whose own hook passes nothing on.
+  on('clock.every', { ms: 83 }, (_$, e, next) => { ticks += 1; return next(e) })
+  const clock = mock.clock(on, { now: NOW })
+  mock.env(on, { HOME: '/home/test' })
+  let isShown = false
+  let player = PLAYER as typeof PLAYER & { state: 'playing' | 'paused' }
+  let blits = 0
+  on('session.start', () => ({ cwd: '/' }))
+  on('command.register', () => ({ value: { command: 'player' } }) as never)
+  on('ui.panes', () => ({ value: [{ id: 'now-playing', isPlaced: isShown, isShown }] }) as never)
+  on('session.surfaces', () => ({ value: ['terminal'] }) as never)
+  on('state.get', (_$, e) => ({
+    value: { value: String(e.key) === 'docked' ? false : player, version: 1 },
+  }) as never)
+  on('fs.read', () => ({ value: JSON.stringify({ at: NOW + 1e9, value: null }) }) as never)
+  on('process.open', () => { throw new Error('no reader in this test') })
+  on('ui.blit', () => { blits += 1; return { value: {} } as never })
+
+  await $.session.start({ cwd: '/' } as never)
+  await clock.advance(5000)
+  expect(ticks).toBe(0)
+
+  isShown = true
+  const pane = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+  await clock.advance(2500)
+  await clock.advance(1000)
+  expect(ticks >= 10).toBe(true)
+  expect(blits >= 10).toBe(true)
+
+  // Paused: the bars sink, then the timer is cancelled.
+  player = { ...PLAYER, state: 'paused' } as never
+  await pane.unmount()
+  const again = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+  await clock.advance(10_000)
+  const settled = blits
+  const quiet = ticks
+  await clock.advance(1000)
+  expect(blits).toBe(settled)
+  expect(ticks).toBe(quiet)
+
+  // Playing again starts it anew.
+  player = PLAYER as never
+  await again.unmount()
+  const last = await $.ui.mount({ ...PANE, surface: 'terminal' } as never)
+  await clock.advance(1000)
+  expect(blits > settled + 5).toBe(true)
+  await last.unmount()
+})

@@ -1,6 +1,6 @@
 {
   "name": "now-playing",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "An Apple Music player pane: the album cover at full resolution, progress, bars tinted from the cover and play controls; /player drives Music from the prompt",
   "author": {
     "name": "sivori",
